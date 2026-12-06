@@ -759,6 +759,31 @@ jobs:
           ATLAS_UI_PY
           rm LumaFold-source.zip
           (cd native && zip -qr ../LumaFold-source.zip .)
+      - name: Harden startup and fullscreen lifecycle
+        shell: bash
+        run: |
+          python3 - <<'STARTUP_PY'
+          from pathlib import Path
+          p=Path("native/app/src/main/java/com/lumafold/game/MainActivity.kt")
+          s=p.read_text(encoding="utf-8")
+          def replace(a,b):
+              global s
+              assert s.count(a)==1, ("startup anchor",a[:100],s.count(a))
+              s=s.replace(a,b,1)
+          replace("    private fun immersive(){\n        if(android.os.Build.VERSION.SDK_INT>=30){window.setDecorFitsSystemWindows(false);window.insetsController?.let{it.hide(WindowInsets.Type.systemBars());it.systemBarsBehavior=WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE}}else{@Suppress(\"DEPRECATION\") window.decorView.systemUiVisibility=5894}\n    }\n    override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)immersive()}","    private fun immersive(){\n        val decor=window.decorView\n        // InsetsController must not be invoked while the Window is unattached.\n        if(!decor.isAttachedToWindow)return\n        decor.post {\n            if(isFinishing||isDestroyed||!decor.isAttachedToWindow||!decor.hasWindowFocus())return@post\n            try {\n                if(android.os.Build.VERSION.SDK_INT>=30){\n                    window.insetsController?.let{controller->\n                        controller.systemBarsBehavior=WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE\n                        controller.hide(WindowInsets.Type.systemBars())\n                    }\n                }else{\n                    @Suppress(\"DEPRECATION\")\n                    decor.systemUiVisibility=5894\n                }\n            }catch(e:RuntimeException){\n                android.util.Log.w(\"LumaFold\",\"Fullscreen unavailable; continuing with safe window insets\",e)\n            }\n        }\n    }\n    override fun onWindowFocusChanged(hasFocus:Boolean){super.onWindowFocusChanged(hasFocus);if(hasFocus)immersive()}")
+          replace("private fun showSplash(){immersive();","private fun showSplash(){android.util.Log.i(\"LumaFold\",\"Splash creating\");")
+          replace("setContentView(root);root.setOnClickListener","setContentView(root);android.util.Log.i(\"LumaFold\",\"Splash attached\");root.setOnClickListener")
+          replace("        immersive();overlay=null;screen=\"\";banner=null","        android.util.Log.i(\"LumaFold\",\"Game UI creating; level=$id\");overlay=null;screen=\"\";banner=null;winPending=false")
+          replace("setContentView(host);immersive();refresh()","setContentView(host);refresh();immersive();android.util.Log.i(\"LumaFold\",\"Game UI ready; level=$id\")")
+          replace("private fun stars(i:Int)=prefs.getInt(\"stars_$i\",0);","private fun stars(i:Int)=prefs.getInt(\"stars_$i\",0).coerceIn(0,3);")
+          replace("        if(done)showVictory(stars(id))","        if(done)host.post{if(!isFinishing&&!isDestroyed&&done&&overlay==null)showVictory(stars(id))}")
+          replace("super.onCreate(savedInstanceState);window.statusBarColor=bg;window.navigationBarColor=bg","super.onCreate(savedInstanceState);android.util.Log.i(\"LumaFold\",\"Activity onCreate\");window.statusBarColor=bg;window.navigationBarColor=bg")
+          replace(";state=Engine.initial(l);restore();hint=",";state=Engine.initial(l);restore();android.util.Log.i(\"LumaFold\",\"Game data loaded; level=$id\");hint=")
+          p.write_text(s,encoding="utf-8")
+          print("Safe startup and lifecycle handling applied")
+          STARTUP_PY
+          rm LumaFold-source.zip
+          (cd native && zip -qr ../LumaFold-source.zip .)
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -817,41 +842,90 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           mkdir -p capture
+          pkg=com.lumafold.game.nativeapp
+          record_pid=""
+          cleanup(){
+            status=$?
+            trap - EXIT
+            set +e
+            adb logcat -b crash -d -v threadtime > capture/crash.txt
+            adb logcat -b main -b system -b events -d -v threadtime > capture/logcat.txt
+            adb shell dumpsys activity exit-info "$pkg" > capture/exit-info.txt
+            adb exec-out screencap -p > capture/LumaFold-native-screen.png
+            if [ -n "$record_pid" ]; then
+              adb shell pkill -2 screenrecord
+              wait "$record_pid"
+              adb pull /sdcard/lumafold-demo.mp4 capture/LumaFold-native-demo.mp4
+            fi
+            echo "=== ANDROID CRASH BUFFER ==="
+            cat capture/crash.txt
+            echo "=== APP RUNTIME LOG ==="
+            grep -E 'LumaFold|FATAL EXCEPTION|AndroidRuntime|Force finishing' capture/logcat.txt | tail -120
+            echo "=== APP EXIT INFO ==="
+            cat capture/exit-info.txt
+            exit "$status"
+          }
+          trap cleanup EXIT
           adb install -r build-apk/app-debug.apk
           adb shell wm size 720x1280
           adb shell wm density 280
           adb shell input keyevent 82
-          adb shell screenrecord --size 720x1280 --bit-rate 10000000 --time-limit 32 /sdcard/lumafold-demo.mp4 &
+          adb shell am force-stop "$pkg"
+          adb logcat -b all -c
+          adb shell screenrecord --size 720x1280 --bit-rate 10000000 --time-limit 70 /sdcard/lumafold-demo.mp4 &
           record_pid=$!
-          adb shell am start -W -n com.lumafold.game.nativeapp/com.lumafold.game.MainActivity
+          adb shell am start -W -n "$pkg/com.lumafold.game.MainActivity"
           sleep 4
+          adb shell pidof "$pkg"
           python3 - <<'PYTHON'
           import subprocess, xml.etree.ElementTree as ET, re, time
+          pkg='com.lumafold.game.nativeapp'
           def adb(*args):
               return subprocess.check_output(['adb',*args],text=True)
-          def tap_text(*labels):
+          def nodes():
+              adb('shell','uiautomator','dump','/sdcard/lf.xml')
+              return list(ET.fromstring(adb('shell','cat','/sdcard/lf.xml')).iter('node'))
+          def check_alive():
+              assert adb('shell','pidof',pkg).strip(), 'LumaFold process exited'
+          def tap(*labels):
               for _ in range(3):
-                  adb('shell','uiautomator','dump','/sdcard/lf.xml')
-                  root=ET.fromstring(adb('shell','cat','/sdcard/lf.xml'))
-                  for node in root.iter('node'):
-                      text=node.attrib.get('text','')
-                      if any(label.lower() in text.lower() for label in labels) and node.attrib.get('enabled')=='true':
-                          x,y,u,v=map(int,re.findall(r'\d+',node.attrib['bounds']))
+                  check_alive()
+                  for n in nodes():
+                      s=n.attrib.get('text','')+' '+n.attrib.get('content-desc','')
+                      if n.attrib.get('package')==pkg and any(v.lower() in s.lower() for v in labels) and n.attrib.get('enabled')=='true':
+                          x,y,u,v=map(int,re.findall(r'\d+',n.attrib['bounds']))
                           adb('shell','input','tap',str((x+u)//2),str((y+v)//2))
                           return True
                   time.sleep(.3)
               return False
-          for i in range(3):
-              if not tap_text('Show move','Выполнить ход','Виконати хід','演示操作'): break
-              time.sleep(.7)
-              if not tap_text('Next','Далее','Далі','下一关'): break
-              time.sleep(.7)
+          check_alive()
+          assert any('LumaFold 7' in n.attrib.get('content-desc','') and n.attrib.get('package')==pkg for n in nodes()),'Game board not visible after launch'
+          print('PASS: main game screen launched')
+          assert tap('Show move','Выполнить ход','Виконати хід','演示操作'),'Tutorial move not found'
+          time.sleep(1.7)
+          assert tap('Next','Далее','Далі','下一关'),'Victory / Next not found after first fold'
+          time.sleep(1)
+          check_alive()
+          print('PASS: first fold, victory, next level')
+          assert tap('Atlas','Атлас','图鉴'),'Atlas button not found'
+          time.sleep(.5)
+          assert any('World atlas' in n.attrib.get('text','') or 'Атлас миров' in n.attrib.get('text','') or 'Атлас світів' in n.attrib.get('text','') or '世界图鉴' in n.attrib.get('text','') for n in nodes()),'Atlas did not open'
+          check_alive()
+          print('PASS: custom atlas opens')
+          assert tap('Close','Закрыть','Закрити','关闭'),'Atlas close not found'
+          time.sleep(.5)
+          assert tap('EN','RU','UK','ZH'),'Language selector not found'
+          time.sleep(.5)
+          assert tap('Українська'),'Ukrainian option not found'
+          time.sleep(1)
+          check_alive()
+          assert any('LumaFold 7' in n.attrib.get('content-desc','') for n in nodes()),'Board not visible after changing language'
+          print('PASS: language change and board return')
           PYTHON
-          wait "$record_pid"
-          adb pull /sdcard/lumafold-demo.mp4 capture/LumaFold-native-demo.mp4
-          adb exec-out screencap -p > capture/LumaFold-native-screen.png
-          adb logcat -d -t 500 > capture/logcat.txt
-          adb shell pidof com.lumafold.game.nativeapp
+          adb shell pidof "$pkg"
+          adb logcat -b crash -d -v threadtime | tee capture/crash.txt
+          if grep -q 'FATAL EXCEPTION' capture/crash.txt; then exit 1; fi
+          echo "Smoke test passed."
           CAPTURE_SCRIPT
       - uses: reactivecircus/android-emulator-runner@v2
         with:
